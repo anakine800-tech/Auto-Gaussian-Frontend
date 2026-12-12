@@ -153,6 +153,9 @@ T114 新增字段（按工单第 6 节；T115 合并前需与 T114 PR 的生产�
 旧 `own.jobs` 未带 cores_kind 的 start_time 仍兼容原始调度器字符串；新格式按 ISO 校验。
 旧 walltime 字符串继续显示；显式新增秒数为 null 时不得退回旧值。
 
+T249 读取 `own.jobs[]` 和 `cluster.jobs[]` 中可选的 `nodes` 字段。值为 `null` 或非空节点名数组，每项为不含空白的非空字符串。
+运行中作业表的“节点”列按快照顺序用逗号和空格连接节点名。旧快照缺省该字段时照常读取，与 `null` 一样显示 `—`。
+
 `cluster.job_summary` 各项均为非负整数或 null：
 `running_jobs`、`running_cores`、`queued_jobs`、`queued_cores`、
 `others_running_jobs`、`others_running_cores`、`others_queued_jobs`、`others_queued_cores`。

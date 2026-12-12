@@ -81,6 +81,7 @@ export function latestSnapshot(rows:Snapshot[]){
 export type Association={study:string|null;attempt:string|null};
 export type Job=Association&{
  job_id:string;name:string;state:string;queue:string;cores:number|null;
+ nodes?:string[]|null;
  user?:string;mine?:boolean;cores_kind?:'allocated'|'requested';mem_gb?:number|null;
  elapsed_seconds?:number|null;elapsed_source?:'start_time'|'walltime_used'|null;
  walltime_limit_seconds?:number|null;start_time?:string|null;qtime?:string|null;

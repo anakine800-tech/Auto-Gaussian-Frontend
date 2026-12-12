@@ -222,6 +222,11 @@ def validate_monitor(data):
             require(type(job['mine']) is bool)
         if new or 'cores_kind' in job:
             require(job['cores_kind'] in ('allocated', 'requested'))
+        nodes = job.get('nodes')
+        if nodes is not None:
+            require(isinstance(nodes, list) and nodes and all(
+                isinstance(node, str) and node and not re.search(r'\s', node)
+                for node in nodes))
         if 'mem_source' in job:
             require(job['mem_source'] in ('scheduler', 'manifest', None))
         if 'mem_gb' in job:
