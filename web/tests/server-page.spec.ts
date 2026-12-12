@@ -59,9 +59,36 @@ test('cards, tabs and arrow keys select detail; preferences persist per server',
  const tabs=page.getByRole('tablist');await tabs.getByRole('tab').first().focus();await page.keyboard.press('ArrowRight');await expect(tabs.getByRole('tab').nth(1)).toBeFocused();await expect(tabs.getByRole('tab').nth(1)).toHaveAttribute('aria-selected','true');
  await page.keyboard.press('End');await expect(tabs.getByRole('tab').last()).toBeFocused();await page.keyboard.press('ArrowRight');await expect(tabs.getByRole('tab').first()).toBeFocused();await page.keyboard.press('ArrowLeft');await expect(tabs.getByRole('tab').last()).toBeFocused();
 });
+test('T249 shows assigned nodes only in the running jobs table',async({page})=>{
+ const data=rows(),cluster=data[3].snapshot!.cluster!;
+ const [other,own]=cluster.jobs!;
+ other.nodes=['compute-b','compute-a'];
+ own.nodes=['compute-a'];
+ cluster.jobs!.push({...job('unknown-nodes',false),nodes:null},job('missing-nodes',false),
+  {...job('empty-nodes',false),nodes:[]});
+ await setup(page,data);
+ const running=page.getByRole('table',{name:'运行中作业表'});
+ const header=running.getByRole('columnheader',{name:'节点',exact:true});
+ await expect(header).toBeVisible();
+ const column=await header.evaluate(th=>(th as HTMLTableCellElement).cellIndex);
+ for(const [id,nodes] of [
+  ['own','compute-a'],['other','compute-b, compute-a'],
+  ['unknown-nodes','—'],['missing-nodes','—'],['empty-nodes','—'],
+ ]){
+  const row=running.getByRole('row').filter({
+   has:page.getByRole('cell',{name:new RegExp('^Synthetic '+id+'(?: |$)')}),
+  });
+  await expect(row.getByRole('cell').nth(column)).toHaveText(nodes);
+ }
+ const queued=page.getByRole('table',{name:'排队中作业表'});
+ await expect(queued.getByRole('columnheader',{name:'节点',exact:true})).toHaveCount(0);
+});
 test('Slurm hides others identity and nodes; summary and unknown memory stay explicit',async({page})=>{
- const data=rows();data[0].snapshot!.cluster!.jobs!.push(job('must-not-leak',false));await setup(page,data);
+ const data=rows();
+ data[0].snapshot!.cluster!.jobs!.push({...job('must-not-leak',false),nodes:['synthetic-hidden-node']});
+ await setup(page,data);
  await page.getByRole('button',{name:'选择服务器 slurm-b'}).click();const panel=page.getByRole('tabpanel');
+ await expect(panel).not.toContainText('synthetic-hidden-node');
  await expect(panel).not.toContainText('userB');await expect(panel).not.toContainText('must-not-leak');await expect(panel.getByText('其他用户：1 个作业 / 8 核',{exact:true})).toBeVisible();await expect(panel.getByText('其他用户：2 个作业 / 8 核',{exact:true})).toBeVisible();
  await expect(page.getByRole('button',{name:'选择服务器 slurm-b'}).getByRole('img',{name:'内存：未知'})).toHaveClass(/resource-unknown/);
  await expect(page.getByRole('button',{name:'选择服务器 slurm-b'})).toContainText('与 slurm-a 共享总上限（只计一次）');

@@ -33,6 +33,7 @@ export function ServerDetail({model:m,revision,now,onRetry,retryMessage}:{model:
     {key:'memory',label:'内存',className:'numeric',render:j=>j.mem_gb==null?'未知':amount(j.mem_gb)+' GB'},
     {key:'time',label:'已运行 / walltime',render:j=><WalltimeProgress used={'elapsed_seconds' in j?j.elapsed_seconds:j.walltime_used} limit={'walltime_limit_seconds' in j?j.walltime_limit_seconds:j.walltime_limit}/>},
     {key:'queue',label:'队列',render:j=>j.queue},
+    ...(running?[{key:'nodes',label:'节点',render:(j:Job)=>j.nodes?.join(', ')||'—'}]:[]),
     {key:'snapshot',label:'最近快照进度',render:j=>j.mine?<SnapshotProgress study={j.study} attempt={j.attempt} revision={revision}/>:<span className="muted">—</span>},
     {key:'job',label:'作业号',optional:true,render:j=>j.job_id},
    ]}/>

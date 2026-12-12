@@ -66,6 +66,28 @@ class ServerMonitorTests(unittest.TestCase):
             data['cluster']['jobs'][0].pop(key, None)
         self.assertIs(validate_monitor(data), data)
 
+    def test_optional_job_nodes_in_current_and_legacy_snapshots(self):
+        for fixture, group in ((monitor_snapshot, 'own'), (enriched_snapshot, 'own'),
+                               (enriched_snapshot, 'cluster')):
+            for fields in ({}, {'nodes': None}, {'nodes': ['compute-a']},
+                           {'nodes': ['compute-a', 'compute-b']}):
+                with self.subTest(fixture=fixture.__name__, group=group, fields=fields):
+                    data = fixture()
+                    jobs = data[group]['jobs']
+                    jobs[0] = dict(jobs[0], **fields)
+                    self.assertIs(validate_monitor(data), data)
+
+    def test_malformed_job_nodes_rejected_in_each_job_list(self):
+        for group in ('own', 'cluster'):
+            for nodes in ('', [], [123], [''], [' '], ['compute-a', 'compute b'],
+                          ['compute-a\t'], ['compute\u00a0b']):
+                with self.subTest(group=group, nodes=nodes):
+                    data = enriched_snapshot()
+                    jobs = data[group]['jobs']
+                    jobs[0] = dict(jobs[0], nodes=nodes)
+                    with self.assertRaisesRegex(ValueError, '快照格式不正确'):
+                        validate_monitor(data)
+
     def test_new_fields_reject_wrong_types_and_ranges(self):
         invalid = [
             (('interval_seconds',), 29), (('interval_seconds',), True),
