@@ -222,6 +222,12 @@ export type AutonomySubmissionPolicy = {
   >;
   routing_sha256: string;
   allow_relaxed: boolean;
+  reroute?: {
+    entries: string[];
+    min_queue_minutes?: number;
+    max_per_object?: number;
+    max_per_wake?: number;
+  };
 };
 export type AutonomyPlan = {
   id: string;

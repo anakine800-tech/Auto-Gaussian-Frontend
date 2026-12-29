@@ -6,6 +6,7 @@ projection deliberately excludes run credentials and arbitrary event payloads.
 """
 from collections import deque
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 from hashlib import sha256
 import json
@@ -29,7 +30,12 @@ EVENTS = {'init', 'plan', 'confirm', 'begin', 'start', 'pause', 'resume',
           'finish', 'end', 'update', 'count', 'recover', 'snapshot',
           'submission_consume', 'submission_dispatch', 'submission_abort',
           'submission_boundary_failure', 'waiting', 'manual_takeover',
-          'cancel_consume', 'cancel_result'}
+          'cancel_consume', 'cancel_result', 'early-recovered', 'finish_rejected',
+          'link_observation', 'link_recheck', 'presubmit_failure', 'object_refused',
+          'manual_resolution', 'unknown_reconciled', 'queue_handoff'}
+HOLDER_FIELDS = {'holder_pid', 'holder_started_at', 'holder_host_sha256'}
+PRESUBMIT_FIELDS = {'round_id', 'run_id', 'object_id', 'attempt_id', 'plan_sha256', 'reason'}
+FINISH_REJECTIONS = ('no_active_lease', 'owner_mismatch', 'lease_expired', 'invalid_finish')
 SUBMISSION_FIELDS = {'attempt_id', 'object_id', 'failure_class', 'ownership_sha256',
                      'round_id', 'run_id', 'plan_sha256', 'rule_sha256', 'max_attempts'}
 WAITING_FIELDS = {'object_id', 'record_sha256', 'round_id', 'run_id', 'plan_sha256'}
@@ -136,7 +142,7 @@ def _submission_policy(value):
     stay in ag; this display adapter does not import or reproduce those checks.
     Unknown keys are unsupported instead of silently hiding a new constraint.
     """
-    _fields(value, POLICY_FIELDS)
+    _optional_fields(value, POLICY_FIELDS, {'reroute'})
     templates = _texts(value['templates'], limit=5)
     _require(bool(templates) and len(set(templates)) == len(templates))
     if set(templates) - {'gaussian', 'gaussian-cp', *PARAMETER_FIELDS}:
@@ -148,7 +154,7 @@ def _submission_policy(value):
     _require(bool(clusters))
     public_clusters = {}
     for name, limits in clusters.items():
-        _text(name, limit=80)
+        _entry_name(name)
         _fields(limits, {'nodes', 'max_committed_cores', 'max_queued_cores', 'max_jobs'})
         nodes = _texts(limits['nodes'], limit=100)
         _require(len(set(nodes)) == len(nodes))
@@ -179,10 +185,22 @@ def _submission_policy(value):
                 item = dict(parameters={key: _text(value, limit=1000, empty=True)
                                         for key, value in parameters.items()})
             public_methods[template].append(item)
-    return dict(templates=templates, clusters=public_clusters,
-                max_cores_per_job=_integer(value['max_cores_per_job'], 1),
-                max_walltime=walltime, methods=public_methods,
-                routing_sha256=_digest(value['routing_sha256']), allow_relaxed=value['allow_relaxed'])
+    result = dict(templates=templates, clusters=public_clusters,
+                  max_cores_per_job=_integer(value['max_cores_per_job'], 1),
+                  max_walltime=walltime, methods=public_methods,
+                  routing_sha256=_digest(value['routing_sha256']), allow_relaxed=value['allow_relaxed'])
+    if 'reroute' in value:
+        options = value['reroute']
+        _optional_fields(options, {'entries'}, {'min_queue_minutes', 'max_per_object', 'max_per_wake'})
+        entries = _texts(options['entries'])
+        _require(entries and len(set(entries)) == len(entries) and set(entries) <= clusters.keys())
+        result['reroute'] = dict(entries=entries)
+        for key in ('min_queue_minutes', 'max_per_object', 'max_per_wake'):
+            if key in options:
+                limit = _integer(options[key], 1)
+                _require(key == 'min_queue_minutes' or limit <= 2)
+                result['reroute'][key] = limit
+    return result
 
 
 def _optional_fields(value, required, optional=()):
@@ -200,13 +218,120 @@ def _version_fields(value):
         _text(value[key], limit=200)
 
 
-def _private_event_fields(value, required, *, versions=True):
+def _private_event_fields(value, required, *, versions=True, optional=()):
     # This path only reads raw journal events; public() sanitizes state, not
     # journal data. Require private evidence fields, validate, then omit them.
-    _fields(value, required | {'token_sha256'} | ({'versions'} if versions else set()))
+    _optional_fields(value, required | {'token_sha256'} | ({'versions'} if versions else set()), optional)
     _digest(value['token_sha256'])
     if versions:
         _version_fields(value['versions'])
+
+
+def _timestamp(value, *, utc=False):
+    _require(isinstance(value, str) and re.fullmatch(
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?'
+        r'(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])', value))
+    stamp = datetime.fromisoformat(value)
+    _require(not utc or stamp.tzinfo == timezone.utc)
+    return stamp.timestamp()
+
+
+def _holder(value, started):
+    # ag hashes the OS boot UUID into holder_host_sha256. Neither the UUID nor
+    # a separate machine name is a journal field. Never probe the local PID.
+    if HOLDER_FIELDS.intersection(value):
+        _require(HOLDER_FIELDS <= value.keys())
+        _require(_integer(value['holder_pid'], 1) <= 2**31 - 1)
+        _require(_timestamp(value['holder_started_at'], utc=True) <= started)
+        _digest(value['holder_host_sha256'])
+    if 'observe_only' in value:
+        _require(type(value['observe_only']) is bool)
+
+
+def _lease(value, at, *, public=False):
+    required = {'run_id', 'round_id', 'owner', 'started_at', 'run_until', 'expires_at'}
+    if not public:
+        required.add('token_sha256')
+    _optional_fields(value, required, HOLDER_FIELDS | {'observe_only', 'token_sha256'})
+    if 'token_sha256' in value:
+        _digest(value['token_sha256'])
+    _identifier(value['run_id'])
+    _identifier(value['round_id'])
+    _text(value['owner'])
+    started, until, expires = (_number(value[key]) for key in ('started_at', 'run_until', 'expires_at'))
+    _require(started <= at and started <= until <= expires)
+    _holder(value, started)
+
+
+def _entry_name(value):
+    _require(isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', value))
+    return value
+
+
+def _link_report(report, at):
+    """Check the persisted ag-link-health/1 summary, without publishing entries."""
+    _fields(report, {'schema', 'observed_at', 'status', 'entries'})
+    _require(report['schema'] == 'ag-link-health/1' and _number(report['observed_at']) == at)
+    rows = report['entries']
+    _require(isinstance(rows, list) and len(rows) <= ENTRY_LIMIT)
+    previous = ''
+    for row in rows:
+        _fields(row, {'name', 'relay_group', 'sampled_at', 'age_seconds', 'interval_seconds', 'status', 'reason'})
+        _require(_entry_name(row['name']) > previous)
+        previous = row['name']
+        if row['relay_group'] is not None:
+            _entry_name(row['relay_group'])
+        age, interval = row['age_seconds'], row['interval_seconds']
+        if row['sampled_at'] is None:
+            _require(age is None)
+        else:
+            # An unknown future sample has a negative, finite age.
+            _require(type(age) in (float, int) and age == at - _timestamp(row['sampled_at']))
+        if interval is not None:
+            _require(_integer(interval, 30) <= 600)
+        if row['status'] == 'unknown':
+            _require(row['reason'] in ('missing', 'invalid', 'configuration', 'future', 'stale'))
+        else:
+            _require(row['status'] in ('success', 'failed') and interval is not None
+                     and age is not None and 0 <= age <= 3 * interval)
+            _require(row['reason'] == ('sample_failed' if row['status'] == 'failed' else None))
+    states = {row['status'] for row in rows}
+    relay = {row['status'] for row in rows if row['relay_group'] is not None}
+    if states == {'failed'}:
+        expected = 'local_outage'
+    elif relay == {'failed'} and 'success' in states:
+        expected = 'relay_outage'
+    elif not states or 'unknown' in states:
+        expected = 'unknown'
+    else:
+        expected = 'cluster_failure' if 'failed' in states else 'healthy'
+    _require(report['status'] == expected)
+
+
+def _start_event(data, at):
+    _private_event_fields(data, {'plan_id', 'owner', 'run_id', 'takeover_reason', 'previous_lease',
+                                 'recovered_stale_state'},
+                          optional=HOLDER_FIELDS | {'observe_only', 'link_health', 'link_recheck', 'ssh_pause_scope'})
+    _identifier(data['plan_id'])
+    _identifier(data['run_id'])
+    _text(data['owner'])
+    _require(type(data['recovered_stale_state']) is bool)
+    _holder(data, at)
+    if {'link_health', 'link_recheck', 'ssh_pause_scope'}.intersection(data):
+        _link_report(data['link_health'], at)
+        settings = data['link_recheck']
+        _fields(settings, {'link_recheck_interval_minutes', 'link_recheck_max_attempts'})
+        _integer(settings['link_recheck_interval_minutes'], 1)
+        _require(_integer(settings['link_recheck_max_attempts']) <= 2)
+        if 'ssh_pause_scope' in data:
+            _require(data['ssh_pause_scope'] == 'all-entries')
+    previous = data['previous_lease']
+    if previous is None:
+        _require(data['takeover_reason'] is None and not data['recovered_stale_state'])
+        return {}
+    _lease(previous, at)
+    _require(previous['expires_at'] <= at)
+    return dict(reason=_public_reason(data['takeover_reason']))
 
 
 def _submission_identity(value):
@@ -214,28 +339,39 @@ def _submission_identity(value):
     result.update({key: _digest(value[key]) for key in ('ownership_sha256', 'plan_sha256', 'rule_sha256')})
     failure = value['failure_class']
     if failure is not None:
-        _text(failure)
-        _require(failure == failure.strip())
+        _require(_text(failure) == failure.strip())
+        failure = _public_reason(failure)
+    if 'queue_source' in value:
+        _require(_identifier(value['queue_source']) != value['attempt_id'] and failure is None)
     result.update(failure_class=failure, max_attempts=_integer(value['max_attempts'], 1))
     return result
+
+
+def _boundary_kind(value):
+    if 'failure_kind' in value:
+        kind = value['failure_kind']
+        _require(kind in ('ssh', 'link', 'object', 'global', 'unknown_pending_reconcile'))
+        if kind == 'unknown_pending_reconcile':
+            _require(value['dispatched'] is True and value['reason'] == 'unknown')
 
 
 def _outcome(value, fields):
     if value is None:
         return None
-    _fields(value, fields)
+    _optional_fields(value, fields, {'failure_kind'} if 'dispatched' in fields else ())
     result = dict(at=_number(value['at']))
     if 'reason' in fields:
-        result['reason'] = _text(value['reason'])
+        result['reason'] = _public_reason(value['reason'])
     if 'dispatched' in fields:
         _require(type(value['dispatched']) is bool)
+        _boundary_kind(value)
         result['dispatched'] = value['dispatched']
     return result
 
 
 def _submission(value):
     _optional_fields(value, SUBMISSION_FIELDS | {'plan_id', 'at', 'dispatch_started', 'aborted_before_dispatch'},
-                     {'owner_token_sha256', 'boundary_failure'})
+                     {'owner_token_sha256', 'boundary_failure', 'queue_source'})
     if 'owner_token_sha256' in value:
         _digest(value['owner_token_sha256'])
     result = _submission_identity(value)
@@ -262,12 +398,31 @@ def _waiting(value, *, saved):
     return result
 
 
+def _presubmit(value, *, saved=False):
+    if saved:
+        _fields(value, PRESUBMIT_FIELDS | {'at'})
+    else:
+        _private_event_fields(value, PRESUBMIT_FIELDS, versions=False)
+    for key in ('round_id', 'run_id', 'object_id'):
+        _identifier(value[key])
+    if value['attempt_id'] is not None:
+        _identifier(value['attempt_id'])
+    _digest(value['plan_sha256'])
+    _text(value['reason'])  # Transport exception text is private, even in ag status.
+
+
 def _consumption_views(state, view):
     """Count only structurally valid saved rows, not successes or free capacity.
 
     Missing fields remain missing for old records. Cross-store reconciliation,
     reservation consumption and action eligibility belong exclusively to ag.
     """
+    if 'presubmit_failures' in state:
+        failures = state['presubmit_failures']
+        _require(isinstance(failures, list) and len(failures) <= ENTRY_LIMIT)
+        for failure in failures:
+            _presubmit(failure, saved=True)
+            _require(_number(failure['at']) <= view['updated_at'])
     if 'submissions' in state:
         records = _mapping(state['submissions'])
         projected = []
@@ -289,7 +444,7 @@ def _consumption_views(state, view):
         value = state['submission_pause']
         _fields(value, {'at', 'attempt_id', 'round_id', 'reason'})
         pause = dict(at=_number(value['at']), attempt_id=_identifier(value['attempt_id']),
-                     round_id=_identifier(value['round_id']), reason=_text(value['reason']))
+                     round_id=_identifier(value['round_id']), reason=_public_reason(value['reason']))
         _require(pause['at'] <= view['updated_at'])
         view['submission_pause'] = pause
     if 'waiting' in state:
@@ -301,11 +456,16 @@ def _consumption_views(state, view):
                     waiting_count=len(projected), waiting_truncated=len(projected) > DISPLAY_EVENTS)
 
 
-def _submission_event(op, data):
+def _submission_event(op, data, at):
     if op == 'submission_consume':
-        _private_event_fields(data, {'record'})
-        _fields(data['record'], SUBMISSION_FIELDS)
+        _private_event_fields(data, {'record'}, optional={'failure_accounting'})
+        if 'failure_accounting' in data:
+            _require(data['failure_accounting'] == 'separate-presubmit/1')
+        _optional_fields(data['record'], SUBMISSION_FIELDS, {'queue_source'})
         return dict(submission=_submission_identity(data['record']))
+    if op == 'presubmit_failure':
+        _presubmit(data)
+        return {}
     if op in ('submission_dispatch', 'submission_abort'):
         required = {'attempt_id', 'ownership_sha256', 'round_id', 'run_id', 'plan_sha256'}
         if op == 'submission_abort':
@@ -315,40 +475,31 @@ def _submission_event(op, data):
         _digest(data['plan_sha256'])
         result = {key: _identifier(data[key]) for key in ('attempt_id', 'round_id', 'run_id')}
         if op == 'submission_abort':
-            result['reason'] = _text(data['reason'])
+            result['reason'] = _public_reason(data['reason'])
         return result
     if op == 'submission_boundary_failure':
         _private_event_fields(data, {'attempt_id', 'ownership_sha256', 'run_id', 'dispatched', 'reason'},
-                              versions=False)
+                              versions=False, optional={'failure_kind'})
         _digest(data['ownership_sha256'])
         _require(type(data['dispatched']) is bool)
+        _boundary_kind(data)
         return dict(attempt_id=_identifier(data['attempt_id']), run_id=_identifier(data['run_id']),
-                    dispatched=data['dispatched'], reason=_text(data['reason']))
+                    dispatched=data['dispatched'], reason=_public_reason(data['reason']))
     if op == 'waiting':
         _private_event_fields(data, WAITING_FIELDS)
         row = _waiting({key: data[key] for key in WAITING_FIELDS}, saved=False)
         return {key: row[key] for key in ('object_id', 'round_id', 'run_id', 'record_sha256')}
     if op == 'manual_takeover':
         _fields(data, {'previous_lease', 'writer_id', 'study_key', 'reason'})
-        previous = data['previous_lease']
-        _optional_fields(previous, {'run_id', 'round_id', 'owner', 'token_sha256',
-                                    'started_at', 'run_until', 'expires_at'}, {'observe_only'})
-        _digest(previous['token_sha256'])
-        _identifier(previous['run_id'])
-        _identifier(previous['round_id'])
-        _text(previous['owner'])
-        started, run_until, expires = [_number(previous[key])
-                                       for key in ('started_at', 'run_until', 'expires_at')]
-        _require(started <= run_until <= expires)
-        if 'observe_only' in previous:
-            _require(type(previous['observe_only']) is bool)
+        _lease(data['previous_lease'], at)
+        _require(data['previous_lease']['expires_at'] <= at)
         _require(isinstance(data['writer_id'], str) and re.fullmatch('[0-9a-f]{32}', data['writer_id']))
         _digest(data['study_key'])
-        return dict(reason=_text(data['reason']))
-    return {}
+        return dict(reason=_public_reason(data['reason']))
+    raise UnsupportedAutonomy('Unknown submission event')
 
 
-def _cancellation_reason(value):
+def _public_reason(value):
     value = _text(value)
     # public() removes the private hash field but leaves reason text intact.
     # Apply the same narrow free-text rule to raw and public records. Evidence
@@ -364,7 +515,24 @@ def _cancellation_reason(value):
     bare = prefix + atom + r'(?:[ \t]+' + spaced + r'(?:[\\/]' + atom + r'|\.[A-Za-z0-9]{1,12}))?'
     quoted = '"' + prefix + r'''[^"\r\n]*"|''' + "'" + prefix + r"[^'\r\n]*'"
     paths = '(?:' + quoted + r'|(?<![A-Za-z0-9_/])' + bare + ')'
-    return re.sub(paths, '[路径已隐藏]', value)
+    value = re.sub(paths, '[路径已隐藏]', value)
+    if re.search(r'@|\b(?:stderr|hostname|account|username|host)\b|\b[\w-]+(?:\.[a-zA-Z][\w-]*)+\b', value, re.I):
+        return '[私有详情已隐藏]'
+    return value
+
+
+def _binding_attempt(binding):
+    """Historical cancellation and snapshot bindings use raw, scheduler-specific job IDs."""
+    _fields(binding, {'study_id', 'attempt_id', 'cluster', 'scheduler', 'job_id',
+                      'manifest_sha256', 'submission_sha256'})
+    _identifier(binding['study_id'])
+    _entry_name(binding['cluster'])
+    _require(binding['scheduler'] in ('pbs', 'slurm'))
+    pattern = r'[1-9][0-9]*' if binding['scheduler'] == 'slurm' else r'[0-9]+(?:\.[A-Za-z0-9][A-Za-z0-9_.-]*)?'
+    _require(re.fullmatch(pattern, _text(binding['job_id'], limit=255)))
+    _digest(binding['manifest_sha256'])
+    _digest(binding['submission_sha256'])
+    return _identifier(binding['attempt_id'])
 
 
 def _cancellation(value, *, saved):
@@ -376,15 +544,6 @@ def _cancellation(value, *, saved):
             _digest(value['token_sha256'])
     else:
         _private_event_fields(value, CANCELLATION_FIELDS)
-    binding = value['binding']
-    _fields(binding, {'study_id', 'attempt_id', 'cluster', 'scheduler', 'job_id',
-                      'manifest_sha256', 'submission_sha256'})
-    _identifier(binding['study_id'])
-    _text(binding['cluster'], limit=255)
-    _text(binding['job_id'], limit=255)
-    _require(binding['scheduler'] in ('pbs', 'slurm'))
-    _digest(binding['manifest_sha256'])
-    _digest(binding['submission_sha256'])
     kind = value['kind']
     _require(kind in ('no_progress', 'reroute'))
     lineage = value['lineage_sha256']
@@ -392,9 +551,9 @@ def _cancellation(value, *, saved):
         _digest(lineage)
     else:
         _require(lineage is None)
-    result = dict(attempt_id=_identifier(binding['attempt_id']), run_id=_identifier(value['run_id']),
+    result = dict(attempt_id=_binding_attempt(value['binding']), run_id=_identifier(value['run_id']),
                   round_id=_identifier(value['round_id']), kind=kind, lineage_sha256=lineage,
-                  reason=_cancellation_reason(value['reason']))
+                  reason=_public_reason(value['reason']))
     for key in ('plan_sha256', 'ownership_sha256', 'evidence_sha256'):
         result[key] = _digest(value[key])
     if saved:
@@ -410,7 +569,7 @@ def _cancellation_result(value, *, saved):
         _private_event_fields(value, CANCELLATION_RESULT_FIELDS, versions=False)
     _require(value['outcome'] in ('accepted', 'unknown'))
     result = dict(attempt_id=_identifier(value['attempt_id']), run_id=_identifier(value['run_id']),
-                  outcome=value['outcome'], reason=_cancellation_reason(value['reason']),
+                  outcome=value['outcome'], reason=_public_reason(value['reason']),
                   consumption_sha256=_digest(value['consumption_sha256']),
                   evidence_sha256=_digest(value['evidence_sha256']))
     if saved:
@@ -461,15 +620,25 @@ def _cancellation_views(state, view):
                     reroute_lineages_count=len(rows), reroute_lineages_truncated=len(rows) > DISPLAY_EVENTS)
 
 
-def _snapshot_summary(value):
+def _snapshot_summary(value, *, seq=None):
     """Display capture provenance only; never open the referenced snapshot."""
-    _mapping(value)
-    binding = _mapping(value['binding'])
+    fields = {'binding', 'snapshot', 'run_id', 'round_id', 'plan_sha256', 'snapshot_sha256', 'log_sha256',
+              'capture_started_at', 'captured_at', 'capture_finished_at', 'capture_started_seq'}
+    if seq is None:
+        _fields(value, fields | {'seq'})
+        seq = _integer(value['seq'], 1)
+    else:
+        _private_event_fields(value, fields)
+    _digest(value['plan_sha256'])
+    _require(_integer(value['capture_started_seq'], 1) < seq)
+    captured = _number(value['captured_at'])
+    _require(_number(value['capture_started_at']) <= captured <= _number(value['capture_finished_at']))
     reference = value['snapshot']
     _require(isinstance(reference, str) and re.fullmatch(r'snapshots/[0-9]{8}T[0-9]{12}Z', reference))
-    return dict(attempt=_identifier(binding['attempt_id']), run_id=_identifier(value['run_id']),
+    datetime.strptime(reference, 'snapshots/%Y%m%dT%H%M%S%fZ')
+    return dict(attempt=_binding_attempt(value['binding']), run_id=_identifier(value['run_id']),
                 round_id=_identifier(value['round_id']), snapshot=reference,
-                captured_at=_number(value['captured_at']),
+                captured_at=captured,
                 snapshot_sha256=_digest(value['snapshot_sha256']), log_sha256=_digest(value['log_sha256']))
 
 
@@ -496,7 +665,7 @@ def manual_block(view):
     return None
 
 
-def _project(snapshot, at):
+def _project(snapshot, at, *, public=False):
     _mapping(snapshot)
     seq = _integer(snapshot['seq'], 1)
     digest = _digest(snapshot['journal_sha256'])
@@ -516,11 +685,14 @@ def _project(snapshot, at):
     view = _base('ok', None, at)
     view.update(seq=seq, journal_sha256=digest, phase=phase, updated_at=updated_at,
                 totals=_totals(state['totals']), summary=_text(state['summary'], empty=True),
-                pending=_texts(state['pending']))
+                # ag also copies object_refused exception details into pending.
+                pending=[item.split(': 需要你看 — ', 1)[0] + ': 需要你看'
+                         if ': 需要你看 — ' in item else item for item in _texts(state['pending'])])
     for plan_id, plan in plans.items():
         _identifier(plan_id)
         _mapping(plan)
-        body = _mapping(plan['body'])
+        body = plan['body']
+        _fields(body, {'id', 'created_at', 'versions', 'spec'})
         _require(body['id'] == plan_id)
         spec = _mapping(body['spec'])
         required_spec = {'goal', 'comparison_groups', 'method_policy', 'mechanism_scope',
@@ -528,14 +700,10 @@ def _project(snapshot, at):
         if set(spec) - required_spec - {'submission_policy'}:
             raise UnsupportedAutonomy('Unknown autonomy plan constraint')
         _require(required_spec <= set(spec))
-        versions = _mapping(body['versions'])
-        _require(type(versions['dirty']) is bool)
-        _require(isinstance(versions['git_commit'], str)
-                 and re.fullmatch(r'[0-9a-f]{40,64}', versions['git_commit']))
-        public_versions = {key: _text(versions[key], limit=200)
-                           for key in ('ag_version', 'rdkit', 'goodvibes')}
-        public_versions.update(git_commit=versions['git_commit'], dirty=versions['dirty'])
-        rules = _mapping(spec['system_rules'])
+        _version_fields(body['versions'])
+        public_versions = dict(body['versions'])
+        rules = spec['system_rules']
+        _fields(rules, {'main', 'small'})
         created = _number(body['created_at'])
         valid_until = _number(spec['valid_until'])
         _require(valid_until > created and _number(spec['estimated_hours']) > 0)
@@ -586,18 +754,17 @@ def _project(snapshot, at):
             item = _snapshot_summary(row)
             _require(key == item['attempt'] + '/' + item['snapshot'])
             item['seq'] = _integer(row['seq'], 1)
-            _require(item['seq'] <= seq and item['captured_at'] <= updated_at)
+            _require(item['seq'] <= seq and row['capture_finished_at'] <= updated_at)
             projected.append(item)
         _require(len({item['seq'] for item in projected}) == len(projected))
         view['snapshots'] = sorted(projected, key=lambda item: item['seq'])[-DISPLAY_EVENTS:]
         view['snapshots_truncated'] = len(projected) > DISPLAY_EVENTS
     lease = state['lease']
     if lease is not None:
-        _mapping(lease)
-        run_id = _identifier(lease['run_id'])
+        _lease(lease, updated_at, public=public)
+        run_id = lease['run_id']
         _require(phase != 'ended' and lease['round_id'] == current_round)
-        started, run_until, expires = [_number(lease[key]) for key in ('started_at', 'run_until', 'expires_at')]
-        _require(started <= run_until <= expires and started <= at)
+        started, run_until, expires = lease['started_at'], lease['run_until'], lease['expires_at']
         row = _mapping(runs[run_id])
         _require(row['round_id'] == current_round and row['started_at'] == started and row['ended_at'] is None)
         view['lease'] = dict(run_id=run_id, round_id=current_round, started_at=started,
@@ -623,7 +790,7 @@ def validate_status(payload, now=None):
         if isinstance(payload, (bytes, bytearray, str)):
             _require(len(payload) <= 4 * 1024 * 1024)
             payload = _decode(payload)
-        result = _project(payload, at)
+        result = _project(payload, at, public=True)
         result['verification'] = 'ag-status'
         return result
     except UnsupportedAutonomy:
@@ -651,10 +818,173 @@ def _read(directory, name, limit):
         return raw
 
 
+def _job(value):
+    # ag stores qualified scheduler bindings (legacy default PBS may omit the entry).
+    _require(re.fullmatch(r'(?:[A-Za-z0-9][A-Za-z0-9_-]{0,63}:)?[0-9]+(?:\.[A-Za-z0-9][A-Za-z0-9_.-]*)?',
+                          _text(value, limit=255)))
+
+
+def _resolution(proof, at, *, manual=False):
+    """Verify private evidence shapes only. No binding, quote or account goes to the UI."""
+    common = {'attempt_id', 'object_id', 'ownership_sha256', 'kind'}
+    _mapping(proof)
+    _identifier(proof['attempt_id'])
+    _identifier(proof['object_id'])
+    _digest(proof['ownership_sha256'])
+    if not manual and proof['kind'] == 'bound':
+        _fields(proof, common | {'job_id'})
+        _job(proof['job_id'])
+        return
+    _fields(proof, common | {'status_sha256', 'evidence_sha256', 'quote' if manual else 'observations'})
+    _digest(proof['status_sha256'])
+    _digest(proof['evidence_sha256'])
+    if manual:
+        _require(proof['kind'] in ('cancelled', 'unknown'))
+        _text(proof['quote'])
+        return
+    _require(proof['kind'] == 'unknown')
+    observations = proof['observations']
+    _fields(observations, {'status', 'monitor'})
+    status = observations['status']
+    _fields(status, {'schema', 'observed_at', 'scheduler', 'job_name', 'matches', 'start_absent', 'account_sha256'})
+    _require(status['schema'] == 'ag-unknown-observation/1' and status['scheduler'] in ('pbs', 'slurm'))
+    _require(_number(status['observed_at']) <= at and status['matches'] == [] and status['start_absent'] is True)
+    _text(status['job_name'], limit=255)
+    _digest(status['account_sha256'])
+    pairs = observations['monitor']
+    _require(isinstance(pairs, list) and 0 < len(pairs) <= ENTRY_LIMIT)
+    for pair in pairs:
+        _fields(pair, {'source', 'cluster', 'scheduler', 'account_sha256', 'job_id', 'samples', 'fresh_until'})
+        _entry_name(pair['cluster'])
+        _require(pair['source'] == 'two-monitor-absences' and pair['job_id'] is None
+                 and pair['account_sha256'] == status['account_sha256'] and pair['scheduler'] == status['scheduler'])
+        _number(pair['fresh_until'])
+        samples = pair['samples']
+        _require(isinstance(samples, list) and len(samples) == 2)
+        for sample in samples:
+            _fields(sample, {'sampled_at', 'sha256', 'snapshot_sha256'})
+            _digest(sample['sha256'])
+            _digest(sample['snapshot_sha256'])
+        _require(_timestamp(samples[0]['sampled_at']) < _timestamp(samples[1]['sampled_at']) <= at)
+
+
+def _observation_event(op, data, at):
+    if op == 'manual_resolution':
+        _resolution(data, at, manual=True)
+        return
+    if op == 'object_refused':
+        _private_event_fields(data, {'run_id', 'object_id', 'reason'}, versions=False, optional={'unknown_attempt'})
+        _identifier(data['run_id'])
+        _identifier(data['object_id'])
+        _text(data['reason'])
+        if 'unknown_attempt' in data:
+            _identifier(data['unknown_attempt'])
+        return
+    fields = {'run_id', 'plan_sha256'}
+    if op == 'queue_handoff':
+        _private_event_fields(data, fields | {'stage', 'successor', 'new_job', 'old_job', 'observation'})
+        _identifier(data['successor'])
+        _job(data['new_job'])
+        _job(data['old_job'])
+        allowed = {
+            'superseded_cancel_pending': (None,),
+            'cancel_dispatch': ('Q', 'PENDING'),
+            'superseded_started_before_cancel': ('R', 'E', 'RUNNING', 'COMPLETING', 'CONFIGURING'),
+            'cancel_response': ('acknowledged', 'scheduler_error', 'response_lost'),
+            'departed': ('departed',),
+        }
+        _require(data['observation'] in allowed[data['stage']])
+    elif op == 'unknown_reconciled':
+        _private_event_fields(data, fields | {'proof'})
+        _resolution(data['proof'], at)
+    else:
+        _private_event_fields(data, fields | {'report'})
+        _link_report(data['report'], at)
+    _identifier(data['run_id'])
+    _digest(data['plan_sha256'])
+
+
+def _lifecycle_event(op, data, at, plans):
+    if op == 'plan':
+        _fields(data, {'body', 'sha256'})
+        body = _mapping(data['body'])
+        # The saved plan has already passed the full schema and byte hash checks.
+        plan = plans[_identifier(body['id'])]
+        _require(body['created_at'] == at and data['sha256'] == plan['sha256']
+                 and sha256(_encode(body)).hexdigest() == plan['sha256'])
+    elif op in ('confirm', 'begin'):
+        _fields(data, {'plan_id', 'versions', 'quote', 'sha256' if op == 'confirm' else 'round_id'})
+        _version_fields(data['versions'])
+        _identifier(data['plan_id'])
+        _text(data['quote'])
+        if op == 'confirm':
+            _digest(data['sha256'])
+        else:
+            _identifier(data['round_id'])
+    elif op == 'start':
+        return _start_event(data, at)
+    elif op == 'early-recovered':
+        _fields(data, {'previous_lease', 'reason', 'pid_check', 'early_seconds'})
+        previous = data['previous_lease']
+        _lease(previous, at)
+        _text(data['reason'])
+        checks = ('process-exited', 'pid-reused') if 'holder_pid' in previous else ('legacy-confirmed-stopped',)
+        _require(data['pid_check'] in checks and _number(data['early_seconds']) == max(0, previous['expires_at'] - at))
+    elif op == 'finish_rejected':
+        _fields(data, {'run_id', 'reason'})
+        _identifier(data['run_id'])
+        _require(data['reason'] in FINISH_REJECTIONS)
+    elif op == 'pause':
+        _fields(data, {'reason'})
+        return dict(reason=_public_reason(data['reason']))
+    elif op in ('resume', 'finish', 'end', 'recover'):
+        fields = {'run_id', 'token_sha256', 'reason'}
+        extra = {'resume': {'versions'}, 'finish': set(), 'end': {'round_id'}, 'recover': {'previous_lease'}}
+        _fields(data, fields | extra[op])
+        if op in ('end', 'recover') and data['run_id'] is None:
+            _require(data['token_sha256'] is None)
+        else:
+            _identifier(data['run_id'])
+            _digest(data['token_sha256'])
+        if op == 'resume':
+            _version_fields(data['versions'])
+        elif op == 'end':
+            _identifier(data['round_id'])
+        elif op == 'recover':
+            previous = data['previous_lease']
+            if previous is not None:
+                _lease(previous, at)
+            if data['run_id'] is None:
+                _require(previous is None or previous['expires_at'] <= at)
+            else:
+                _require(previous is not None and previous['run_id'] == data['run_id']
+                         and previous['token_sha256'] == data['token_sha256'])
+        return dict(reason=_public_reason(data['reason']))
+    elif op == 'update':
+        _private_event_fields(data, {'run_id', 'summary', 'pending', 'objects'})
+        _identifier(data['run_id'])
+        _texts(data['pending'])
+        # User-defined object contents have no display contract. Validate keys only and omit the map.
+        for key in _mapping(data['objects']):
+            _identifier(key)
+        return dict(summary=_text(data['summary'], empty=True))
+    elif op == 'count':
+        _private_event_fields(data, {'run_id', 'kind', 'request_id', 'object_id', 'failure_class', 'evidence'})
+        for key in ('run_id', 'request_id', 'object_id'):
+            _identifier(data[key])
+        _require(data['kind'] in COUNTERS)
+        _text(data['failure_class'])
+        _text(data['evidence'])
+    elif op != 'init':
+        raise UnsupportedAutonomy('Unknown lifecycle event')
+    return {}
+
+
 def _journal(raw, snapshot):
     _require(raw and raw.endswith(b'\n'))
     lines = raw.splitlines(keepends=True)
-    _require(len(lines) <= ENTRY_LIMIT)
+    _require(len(lines) <= ENTRY_LIMIT and snapshot['seq'] == len(lines)
+             and snapshot['journal_sha256'] == sha256(lines[-1]).hexdigest())
     previous, previous_at, events = None, None, deque(maxlen=DISPLAY_EVENTS)
     for seq, line in enumerate(lines, 1):
         event = _decode(line)
@@ -669,26 +999,26 @@ def _journal(raw, snapshot):
             _require(event['op'] == 'init' and event['data'] == {})
         else:
             _require(event['op'] != 'init')
-        item = dict(seq=seq, op=event['op'], at=at)
-        data = event['data']
-        item.update(_submission_event(event['op'], data))
-        if event['op'] == 'cancel_consume':
+        op, data = event['op'], event['data']
+        item = dict(seq=seq, op=op, at=at)
+        if op in ('submission_consume', 'submission_dispatch', 'submission_abort', 'submission_boundary_failure',
+                  'presubmit_failure', 'waiting', 'manual_takeover'):
+            item.update(_submission_event(op, data, at))
+        elif op in ('link_observation', 'link_recheck', 'object_refused', 'manual_resolution',
+                    'unknown_reconciled', 'queue_handoff'):
+            _observation_event(op, data, at)
+        elif op == 'cancel_consume':
             item['cancellation'] = _cancellation(data, saved=False)
-        elif event['op'] == 'cancel_result':
+        elif op == 'cancel_result':
             item['cancellation_result'] = _cancellation_result(data, saved=False)
-        if event['op'] in ('pause', 'resume', 'finish', 'end', 'recover') and 'reason' in data:
-            item['reason'] = _text(data['reason'])
-        elif event['op'] == 'start' and data.get('takeover_reason') is not None:
-            item['reason'] = _text(data['takeover_reason'])
-        elif event['op'] == 'update' and 'summary' in data:
-            item['summary'] = _text(data['summary'], empty=True)
-        elif event['op'] == 'snapshot':
-            item['snapshot'] = _snapshot_summary(data)
-            _require(item['snapshot']['captured_at'] <= at)
+        elif op == 'snapshot':
+            item['snapshot'] = _snapshot_summary(data, seq=seq)
+            _require(data['capture_finished_at'] <= at)
+        else:
+            item.update(_lifecycle_event(op, data, at, snapshot['state']['plans']))
         events.append(item)
         previous_at = at
         previous = sha256(line).hexdigest()
-    _require(snapshot['seq'] == len(lines) and snapshot['journal_sha256'] == previous)
     _require(snapshot['state']['updated_at'] == events[-1]['at'])
     return list(events), len(lines) > DISPLAY_EVENTS
 

@@ -289,6 +289,15 @@ function consumptionStatus(): AutonomyStatus {
         at: at - 40,
         reason: "Synthetic expired-lease takeover",
       },
+      { seq: 16, op: "presubmit_failure", at: at - 39 },
+      { seq: 17, op: "early-recovered", at: at - 38 },
+      { seq: 18, op: "finish_rejected", at: at - 37 },
+      { seq: 19, op: "link_observation", at: at - 36 },
+      { seq: 20, op: "link_recheck", at: at - 35 },
+      { seq: 21, op: "object_refused", at: at - 34 },
+      { seq: 22, op: "manual_resolution", at: at - 33 },
+      { seq: 23, op: "unknown_reconciled", at: at - 32 },
+      { seq: 24, op: "queue_handoff", at: at - 31 },
     ],
   };
 }
@@ -589,10 +598,18 @@ test("plan submission limits and event reasons are displayed without filling mis
   await expect(page.locator(".autonomy-events")).toContainText(
     "合成事件摘要：已核对输入。",
   );
+  await expect(policy).not.toContainText("计划内排队改投约束");
+  data.plans[0].spec.submission_policy!.reroute = {
+    entries: ["named"],
+    min_queue_minutes: 420,
+  };
   data.plans[0].spec.submission_policy!.allow_relaxed = false;
   await page.getByRole("button", { name: "刷新", exact: true }).click();
   await page.getByText("计划内提交约束", { exact: true }).click();
   await expect(policy).toContainText("allow_relaxed=false");
+  await expect(policy).toContainText("计划内排队改投约束");
+  await expect(policy).toContainText("420");
+  await expect(policy.getByText("未记录", { exact: true })).toHaveCount(2);
   delete data.plans[0].spec.submission_policy;
   await page.getByRole("button", { name: "刷新", exact: true }).click();
   await expect(page.getByRole("region", { name: "保存的计划" })).toContainText(
@@ -734,6 +751,15 @@ test("persisted consumption stays separate from intentions and keeps aborted res
     "提交边界失败",
     "记录无可用提交位置",
     "人工接管已过期租约",
+    "提交消耗前失败",
+    "提前收回暂停中的租约",
+    "结束唤醒请求被拒绝",
+    "记录链路状态变化",
+    "复查链路状态",
+    "对象需人工核对",
+    "记录人工核清决定",
+    "核清未确定的提交结果",
+    "记录排队改投交接",
   ]) {
     await expect(page.locator(".autonomy-events")).toContainText(label);
   }

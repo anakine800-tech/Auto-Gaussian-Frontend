@@ -41,6 +41,15 @@ const eventLabels: Record<string, string> = {
   snapshot: "记录观察快照",
   count: "记录计数",
   recover: "恢复记录",
+  "early-recovered": "提前收回暂停中的租约",
+  finish_rejected: "结束唤醒请求被拒绝",
+  link_observation: "记录链路状态变化",
+  link_recheck: "复查链路状态",
+  presubmit_failure: "提交消耗前失败",
+  object_refused: "对象需人工核对",
+  manual_resolution: "记录人工核清决定",
+  unknown_reconciled: "核清未确定的提交结果",
+  queue_handoff: "记录排队改投交接",
   submission_consume: "记录提交消耗",
   submission_dispatch: "进入调度调用边界",
   submission_abort: "调用前中止（保留消耗）",
@@ -116,6 +125,28 @@ function SubmissionPolicy({ policy }: { policy: AutonomySubmissionPolicy }) {
           },
         ]}
       />
+      {policy.reroute && (
+        <>
+          <h4>计划内排队改投约束</h4>
+          <FactGrid
+            facts={[
+              { label: "入口", value: policy.reroute.entries.join("、") },
+              {
+                label: "最短排队时间（分钟）",
+                value: policy.reroute.min_queue_minutes ?? "未记录",
+              },
+              {
+                label: "每个对象上限",
+                value: policy.reroute.max_per_object ?? "未记录",
+              },
+              {
+                label: "每次唤醒上限",
+                value: policy.reroute.max_per_wake ?? "未记录",
+              },
+            ]}
+          />
+        </>
+      )}
       <h4>入口与节点范围</h4>
       {Object.entries(policy.clusters).map(([name, limits]) => (
         <section key={name} aria-label={`入口约束 ${name}`}>

@@ -147,8 +147,9 @@ class AutonomyReaderTests(unittest.TestCase):
         raw = path.read_bytes()
         previous = snapshot['journal_sha256']
         for seq in range(3, DISPLAY_EVENTS + 6):
-            line = encoded(dict(seq=seq, prev_sha256=previous, op='update', at=NOW - 1,
-                                data=dict(token=FAKE_TOKEN)))
+            line = encoded(dict(seq=seq, prev_sha256=previous, op='object_refused', at=NOW - 1,
+                                data=dict(run_id='wake-demo', object_id='object-demo', reason=FAKE_TOKEN,
+                                          token_sha256=sha256(FAKE_TOKEN.encode()).hexdigest())))
             previous = sha256(line).hexdigest()
             raw += line
         snapshot.update(seq=DISPLAY_EVENTS + 5, journal_sha256=previous)
@@ -559,6 +560,251 @@ class AutonomyReaderTests(unittest.TestCase):
                 self.assertNotIn(FAKE_TOKEN, json.dumps(data))
                 self.assertNotIn('future_constraint', json.dumps(data))
 
+    def test_consumption_versions_and_presubmit_diagnostics_stay_separate(self):
+        snapshot = create_autonomy(self.study, now=NOW)
+        _, consume = self.new_submission_events(snapshot)[0]
+        self.append_event(snapshot, 'submission_consume', consume)
+        modern = dict(consume, failure_accounting='separate-presubmit/1')
+        self.append_event(snapshot, 'submission_consume', modern)
+        view = self.read()
+        self.assertEqual(view['events'][-2]['submission'], view['events'][-1]['submission'])
+        self.assertNotIn('failure_accounting', json.dumps(view))
+        self.append_event(snapshot, 'submission_consume', dict(modern, record=dict(
+            consume['record'], failure_class='stderr: ' + FAKE_TOKEN)))
+        self.assertEqual(self.read()['events'][-1]['submission']['failure_class'], '[私有详情已隐藏]')
+        error = dict(run_id='wake-demo', round_id='round-demo', object_id='object-private',
+                     token_sha256=consume['token_sha256'], plan_sha256=consume['record']['plan_sha256'],
+                     reason='stderr: ' + FAKE_TOKEN + ' /private/hidden.log')
+        for attempt in (None, 'unconsumed-demo'):
+            self.append_event(snapshot, 'presubmit_failure', dict(error, attempt_id=attempt))
+        snapshot['state']['presubmit_failures'] = [
+            dict({k: v for k, v in error.items() if k != 'token_sha256'}, at=NOW - 1, attempt_id=attempt)
+            for attempt in (None, 'unconsumed-demo')]
+        snapshot['state']['pending'].append('object-private: 需要你看 — ' + error['reason'])
+        self.append_event(snapshot, 'object_refused', dict(object_id='object-private', reason=error['reason'],
+                          run_id='wake-demo', token_sha256=error['token_sha256'], unknown_attempt='attempt-demo'))
+        for view in (self.read(), validate_status(snapshot, now=NOW)):
+            self.assertEqual(view['status'], 'ok')
+            self.assertEqual(view['pending'][-1], 'object-private: 需要你看')
+            self.assertNotIn('submissions_count', view)
+            for private in (FAKE_TOKEN, 'stderr', 'hidden.log', 'presubmit_failures', 'unconsumed-demo'):
+                self.assertNotIn(private, json.dumps(view))
+        for item in self.read()['events'][-3:]:
+            self.assertEqual(set(item), {'seq', 'op', 'at'})
+        snapshot['state']['presubmit_failures'][0]['token_sha256'] = error['token_sha256']
+        write_snapshot(self.study, snapshot)
+        for view in (self.read(), validate_status(snapshot, now=NOW)):
+            self.assertEqual(view['status'], 'unsupported')
+        for marker in (None, False, 1, 'separate-presubmit/2', {}, []):
+            self.reject_event('submission_consume', dict(consume, failure_accounting=marker))
+        self.reject_event('submission_consume', dict(consume, record=dict(consume['record'],
+                          failure_accounting='separate-presubmit/1')))
+        nullable = dict(error, attempt_id=None)
+        for changes in (dict(attempt_id=False), dict(attempt_id='../x'), dict(plan_sha256='bad'),
+                        dict(reason=''), dict(token_sha256=None), dict(versions=consume['versions'])):
+            self.reject_event('presubmit_failure', dict(nullable, **changes))
+        self.reject_event('presubmit_failure', error)  # Nullable, never optional.
+
+    def reject_event(self, op, data):
+        with self.subTest(op=op, keys=sorted(data)):
+            snapshot = create_autonomy(self.study, 'paused', lease='none', now=NOW)
+            self.append_event(snapshot, op, data)
+            view = self.read()
+            self.assertIn(view['status'], ('invalid', 'unsupported'))
+            self.assertTrue(view['manual_actions_blocked'])
+            self.assertEqual(view['events'], [])
+            self.assertNotIn(FAKE_TOKEN, json.dumps(view))
+
+    def holder(self):
+        return dict(holder_pid=2147483647, holder_started_at='2026-01-01T00:00:00+00:00',
+                    holder_host_sha256='ab' * 32)
+
+    def test_holder_identity_is_atomic_in_status_start_and_historical_leases(self):
+        snapshot = create_autonomy(self.study, 'paused', now=NOW)
+        lease = snapshot['state']['lease']
+        lease.update(self.holder())
+        events = self.new_submission_events(snapshot)
+        manual = events[-1][1]
+        manual['previous_lease'].update(self.holder())
+        start = dict(run_id='wake-next', plan_id='plan-demo', owner=FAKE_TOKEN, token_sha256='a' * 64,
+                     previous_lease=manual['previous_lease'], takeover_reason='合成接管',
+                     recovered_stale_state=True, versions=events[0][1]['versions'], **self.holder())
+        self.append_event(snapshot, 'start', start)
+        self.append_event(snapshot, 'manual_takeover', manual)
+        self.append_event(snapshot, 'recover', dict(previous_lease=manual['previous_lease'], reason='恢复',
+                                                   run_id=None, token_sha256=None))
+        public = deepcopy(snapshot)
+        del public['state']['lease']['token_sha256']
+        with patch('subprocess.Popen', side_effect=AssertionError('No process lookup')):
+            for view in (self.read(), validate_status(public, now=NOW)):
+                self.assertEqual(view['status'], 'ok', view)
+                self.assertTrue(view['manual_actions_blocked'])
+                for secret in ('holder_', FAKE_TOKEN, *map(str, self.holder().values())):
+                    self.assertNotIn(secret, json.dumps(view))
+        write_snapshot(self.study, public)
+        self.assertEqual(self.read()['status'], 'invalid')  # Only public status can drop the token digest.
+        variants = [dict(holder_pid=i) for i in (False, 0, -1, 2**31, 1.5, '1')]
+        variants += [dict(holder_started_at=t) for t in (None, '2025-02-29T00:00:00Z', '2025-01-01',
+                     '2025-01-01T12:34:56', '2025-01-01T12:34:56+01:00', '2099-01-01T12:34:56Z')]
+        variants += [dict(holder_host_sha256='A' * 64), dict(boot_uuid=FAKE_TOKEN), dict(observe_only=1)]
+        for change in variants:
+            broken = dict(lease, **change)
+            public['state']['lease'] = broken
+            self.assertIn(validate_status(public, now=NOW)['status'], ('invalid', 'unsupported'))
+            self.reject_event('start', dict(start, **change))
+            self.reject_event('manual_takeover', dict(manual, previous_lease=dict(manual['previous_lease'], **change)))
+        for key in self.holder():
+            partial = dict(lease)
+            del partial[key]
+            public['state']['lease'] = partial
+            self.assertEqual(validate_status(public, now=NOW)['status'], 'invalid')
+            self.reject_event('start', {k: v for k, v in start.items() if k != key})
+            self.reject_event('recover', dict(previous_lease=partial, reason='恢复',
+                              run_id=lease['run_id'], token_sha256=lease['token_sha256']))
+
+    def test_early_recovery_checks_time_and_process_evidence_without_revealing_it(self):
+        snapshot = create_autonomy(self.study, 'paused', lease='none', now=NOW)
+        old = self.new_submission_events(snapshot)[-1][1]['previous_lease']
+        legacy = dict(previous_lease=old, pid_check='legacy-confirmed-stopped', early_seconds=0, reason=FAKE_TOKEN)
+        self.append_event(snapshot, 'early-recovered', legacy)
+        active = dict(old, started_at=NOW - 5000, run_until=NOW - 1400, expires_at=NOW + 400, **self.holder())
+        for check in ('pid-reused', 'process-exited'):
+            current = dict(legacy, previous_lease=active, pid_check=check, early_seconds=401)
+            self.append_event(snapshot, 'early-recovered', current)
+        for reason in ('owner_mismatch', 'no_active_lease', 'lease_expired', 'invalid_finish'):
+            self.append_event(snapshot, 'finish_rejected', dict(run_id='wake-demo', reason=reason))
+        view = self.read()
+        self.assertEqual(view['status'], 'ok', view)
+        self.assertTrue(all(set(item) == {'seq', 'op', 'at'} for item in view['events'][-7:]))
+        self.assertNotIn(FAKE_TOKEN, json.dumps(view))
+        for changes in (dict(pid_check='legacy-confirmed-stopped'), dict(early_seconds=400),
+                        dict(early_seconds=-1), dict(reason=None), dict(process_start=FAKE_TOKEN)):
+            self.reject_event('early-recovered', dict(current, **changes))
+        self.reject_event('early-recovered', dict(legacy, early_seconds=False))
+        self.reject_event('early-recovered', dict(legacy, pid_check='process-exited'))
+        self.reject_event('finish_rejected', dict(run_id='wake-demo', reason='other'))
+        self.reject_event('finish_rejected', dict(run_id='wake-demo', reason='invalid_finish', token=FAKE_TOKEN))
+
+    def test_link_events_and_start_generations_validate_nested_private_reports(self):
+        snapshot = create_autonomy(self.study, now=NOW)
+        consume = self.new_submission_events(snapshot)[0][1]
+        private = dict(run_id='wake-demo', token_sha256=consume['token_sha256'], versions=consume['versions'])
+        start = dict(private, plan_id='plan-demo', owner=FAKE_TOKEN, previous_lease=None,
+                     takeover_reason=None, recovered_stale_state=False)
+        self.append_event(snapshot, 'start', start)
+        row = dict(name='hidden-entry', relay_group='hidden-group', sampled_at='2033-05-18T03:33:18Z',
+                   age_seconds=1, interval_seconds=30, status='success', reason=None)
+        report = dict(schema='ag-link-health/1', observed_at=NOW - 1, entries=[row], status='healthy')
+        settings = dict(link_recheck_interval_minutes=30, link_recheck_max_attempts=2)
+        start.update(link_health=report, link_recheck=settings)
+        self.append_event(snapshot, 'start', start)
+        self.append_event(snapshot, 'start', dict(start, ssh_pause_scope='all-entries', **self.holder()))
+        event = dict(private, report=report, plan_sha256='c' * 64)
+        for op in ('link_observation', 'link_recheck'):
+            self.append_event(snapshot, op, event)
+        view = self.read()
+        self.assertEqual(view['status'], 'ok', view)
+        for secret in ('hidden-entry', 'hidden-group', FAKE_TOKEN, 'sampled_at', 'holder_pid'):
+            self.assertNotIn(secret, json.dumps(view))
+        for changes in (dict(age_seconds=True), dict(sampled_at='not-a-stamp'), dict(interval_seconds=29),
+                        dict(host=FAKE_TOKEN), dict(status='future'), dict(reason=FAKE_TOKEN)):
+            self.reject_event('link_recheck', dict(event, report=dict(report, entries=[dict(row, **changes)])))
+        self.reject_event('link_observation', dict(event, report=dict(report, observed_at=NOW)))
+        self.reject_event('start', dict(start, link_recheck=dict(settings, link_recheck_max_attempts=3)))
+        self.reject_event('start', dict(start, ssh_pause_scope='other'))
+        self.reject_event('start', {k: v for k, v in start.items() if k != 'link_health'})
+
+    def test_queue_handoff_and_failure_kinds_keep_legacy_projection(self):
+        snapshot = create_autonomy(self.study, now=NOW)
+        policy = dict(self.policy(), reroute=dict(entries=['entry-demo'], max_per_object=2))
+        self.save_plan_spec(snapshot, submission_policy=policy)
+        events = self.new_submission_events(snapshot)
+        consume = events[0][1]
+        consume['record']['queue_source'] = 'attempt-previous'
+        self.append_event(snapshot, 'submission_consume', dict(consume, failure_accounting='separate-presubmit/1'))
+        reference = dict(run_id='wake-demo', token_sha256=consume['token_sha256'], versions=consume['versions'],
+                         plan_sha256=consume['record']['plan_sha256'], successor='attempt-0',
+                         old_job='hidden-entry:11.hidden-job', new_job='target:22')
+        for stage, observed in (('superseded_cancel_pending', None), ('cancel_dispatch', 'Q'),
+                                ('superseded_started_before_cancel', 'RUNNING'),
+                                ('cancel_response', 'response_lost'), ('departed', 'departed')):
+            self.append_event(snapshot, 'queue_handoff', dict(reference, stage=stage, observation=observed))
+        failure = dict(events[3][1], dispatched=True, reason='unknown', failure_kind='unknown_pending_reconcile')
+        record = self.submission_record(snapshot, dispatch_started=dict(at=NOW - 10), queue_source='attempt-previous',
+                        boundary_failure=dict(at=NOW - 1, dispatched=True, reason='unknown',
+                                              failure_kind='unknown_pending_reconcile'))
+        snapshot['state']['submissions'] = {'attempt-0': record}
+        self.append_event(snapshot, 'submission_boundary_failure', failure)
+        for view in (self.read(), validate_status(snapshot, now=NOW)):
+            self.assertEqual(view['status'], 'ok', view)
+            self.assertEqual(view['plans'][0]['spec']['submission_policy'], policy)
+            self.assertEqual(view['submissions'][0]['boundary_failure']['reason'], 'unknown')
+            for private in ('hidden-job', 'hidden-entry', 'attempt-previous', 'old_job', 'new_job'):
+                self.assertNotIn(private, json.dumps(view))
+        record['boundary_failure']['failure_kind'] = 'other'
+        self.assertEqual(validate_status(snapshot, now=NOW)['status'], 'invalid')
+        for changes in (dict(stage='cancel_dispatch', observation='R'), dict(stage='unknown', observation=None),
+                        dict(stage='departed', observation='departed', old_job='bad')):
+            self.reject_event('queue_handoff', dict(reference, **changes))
+        for changes in (dict(failure_kind='other'), dict(failure_kind=None), dict(dispatched=False), dict(reason='bad')):
+            self.reject_event('submission_boundary_failure', dict(failure, **changes))
+        self.reject_event('submission_consume', dict(consume, record=dict(consume['record'], queue_source=None)))
+        for options in (dict(entries=[]), dict(entries=['other']), dict(entries=['entry-demo'], max_per_wake=True),
+                        dict(entries=['entry-demo'], max_per_object=3), dict(entries=['entry-demo'], extra=1)):
+            self.save_plan_spec(snapshot, submission_policy=dict(policy, reroute=options))
+            self.assertIn(self.read()['status'], ('invalid', 'unsupported'))
+
+    def test_resolution_evidence_is_checked_and_never_published(self):
+        snapshot = create_autonomy(self.study, now=NOW)
+        consume = self.new_submission_events(snapshot)[0][1]
+        private = dict(run_id='wake-demo', token_sha256=consume['token_sha256'], versions=consume['versions'],
+                       plan_sha256=consume['record']['plan_sha256'])
+        identity = dict(attempt_id='attempt-0', object_id='object-0', ownership_sha256='1' * 64)
+        source = dict(identity, status_sha256='2' * 64, evidence_sha256='3' * 64)
+        manual = dict(source, kind='cancelled', quote=FAKE_TOKEN)
+        self.append_event(snapshot, 'manual_resolution', manual)
+        bound = dict(identity, kind='bound', job_id='hidden-entry:123.hidden-job')
+        self.append_event(snapshot, 'unknown_reconciled', dict(private, proof=bound))
+        status = dict(schema='ag-unknown-observation/1', observed_at=NOW - 4, job_name='hidden-job',
+                      scheduler='pbs', matches=[], start_absent=True, account_sha256='4' * 64)
+        pair = dict(source='two-monitor-absences', cluster='hidden-entry', scheduler='pbs', job_id=None,
+                    account_sha256='4' * 64, fresh_until=NOW + 30,
+                    samples=[dict(sampled_at=t, sha256='5' * 64, snapshot_sha256='6' * 64)
+                             for t in ('2033-05-18T03:32:40Z', '2033-05-18T03:33:10Z')])
+        proof = dict(source, kind='unknown', observations=dict(status=status, monitor=[pair]))
+        self.append_event(snapshot, 'unknown_reconciled', dict(private, proof=proof))
+        view = self.read()
+        self.assertEqual(view['status'], 'ok', view)
+        self.assertTrue(all(set(item) == {'seq', 'op', 'at'} for item in view['events'][-3:]))
+        for private_text in ('hidden-entry', 'hidden-job', '4' * 64, FAKE_TOKEN):
+            self.assertNotIn(private_text, json.dumps(view))
+        self.reject_event('manual_resolution', dict(manual, quote=None))
+        self.reject_event('unknown_reconciled', dict(private, proof=dict(bound, observations={})))
+        for changes in (dict(matches=['unexpected']), dict(start_absent=1), dict(account_sha256='7' * 64)):
+            invalid = dict(proof, observations=dict(status=dict(status, **changes), monitor=[pair]))
+            self.reject_event('unknown_reconciled', dict(private, proof=invalid))
+        for changes in (dict(sampled_at='2033-02-30T00:00:00Z'), dict(raw=FAKE_TOKEN), dict(sha256='')):
+            invalid = deepcopy(proof)
+            invalid['observations']['monitor'][0]['samples'][0].update(changes)
+            self.reject_event('unknown_reconciled', dict(private, proof=invalid))
+
+    def test_legacy_lifecycle_events_reject_extra_keys_and_bad_private_fields(self):
+        snapshot = create_autonomy(self.study, now=NOW)
+        update = json.loads((self.study / 'autonomy/journal.jsonl').read_bytes().splitlines()[-1])['data']
+        self.reject_event('update', dict(update, token=FAKE_TOKEN))
+        self.reject_event('update', dict(update, pending=[None]))
+        self.reject_event('pause', dict(reason='pause', owner=FAKE_TOKEN))
+        self.reject_event('end', dict(run_id=None, token_sha256='a' * 64, reason='end', round_id='round-demo'))
+        self.reject_event('finish', dict(run_id='wake-demo', token_sha256='x', reason='finish'))
+        self.reject_event('object_refused', dict(run_id='wake-demo', token_sha256='a' * 64, reason='refused',
+                          object_id='demo', unknown_attempt=False))
+        snapshot = create_autonomy(self.study, now=NOW)
+        payload = self.add_snapshot_event(snapshot)
+        self.reject_event('snapshot', dict(payload, raw_details=FAKE_TOKEN))
+        self.reject_event('snapshot', dict(payload, binding=dict(payload['binding'], job_id='not-a-job')))
+        self.reject_event('snapshot', dict(payload, capture_started_seq=True))
+        self.reject_event('snapshot', dict(payload, capture_finished_at=NOW))
+
     def test_observe_only_lease_is_shown_without_changing_manual_refusal(self):
         snapshot = create_autonomy(self.study, now=NOW)
         snapshot['state']['lease']['observe_only'] = True
@@ -765,6 +1011,7 @@ class AutonomyReaderTests(unittest.TestCase):
             ('cancel', 'consumption_sha256', 'bad', 'invalid'), ('cancel', 'raw_secret', FAKE_TOKEN, 'unsupported'),
             ('cancel', 'missing:reason', None, 'invalid'), ('binding', 'attempt_id', '../secret', 'invalid'),
             ('binding', 'scheduler', 'future', 'invalid'), ('binding', 'job_id', {}, 'invalid'),
+            ('binding', 'scheduler', 'slurm', 'invalid'), ('binding', 'cluster', '../private', 'invalid'),
             ('binding', 'absolute_path', '/private/secret-file', 'unsupported'),
             ('result', 'outcome', 'stopped', 'invalid'), ('result', 'outcome', True, 'invalid'),
             ('result', 'attempt_id', 'another-attempt', 'invalid'), ('result', 'run_id', 'another-run', 'invalid'),
@@ -859,9 +1106,13 @@ class AutonomyReaderTests(unittest.TestCase):
         path = self.study / 'autonomy/journal.jsonl'
         raw = path.read_bytes()
         previous = snapshot['journal_sha256']
-        cases = [('pause', dict(reason='合成暂停原因', token=FAKE_TOKEN, owner=FAKE_TOKEN)),
-                 ('start', dict(takeover_reason='合成接管原因', previous_lease={'token': FAKE_TOKEN})),
-                 ('update', dict(summary='合成事件摘要', reason=FAKE_TOKEN, objects={'token': FAKE_TOKEN}))]
+        previous_lease = self.new_submission_events(snapshot)[-1][1]['previous_lease']
+        update = json.loads(raw.splitlines()[-1])['data']
+        cases = [('pause', dict(reason='合成暂停原因')),
+                 ('start', dict(plan_id='plan-demo', owner=FAKE_TOKEN, run_id='wake-new',
+                                takeover_reason='合成接管原因', previous_lease=previous_lease,
+                                token_sha256='f' * 64, recovered_stale_state=False, versions=update['versions'])),
+                 ('update', dict(update, summary='合成事件摘要'))]
         for seq, (op, data) in enumerate(cases, 3):
             line = encoded(dict(seq=seq, prev_sha256=previous, op=op, at=NOW - 1, data=data))
             previous = sha256(line).hexdigest()
@@ -891,21 +1142,19 @@ class AutonomyReaderTests(unittest.TestCase):
         seq = snapshot['seq'] + 1
         reference = f'snapshots/20261029T1200{index:02d}000000Z'
         record = dict(binding=dict(study_id='butane-demo', attempt_id='anti',
-                                   cluster='private-entry-omitted', scheduler='pbs', job_id='private-job-omitted',
+                                   cluster='private-entry-omitted', scheduler='pbs', job_id='123.private-job-omitted',
                                    manifest_sha256='b' * 64, submission_sha256='c' * 64),
                       run_id='wake-demo', round_id='round-demo', snapshot=reference,
                       captured_at=NOW - 1, capture_started_at=NOW - 3, capture_finished_at=NOW - 1,
                       capture_started_seq=1, plan_sha256='d' * 64,
                       snapshot_sha256='e' * 64, log_sha256='f' * 64,
-                      token_sha256=sha256(FAKE_TOKEN.encode()).hexdigest(), token=FAKE_TOKEN,
-                      versions={'private': FAKE_TOKEN}, raw_details={'private': FAKE_TOKEN})
+                      token_sha256=sha256(FAKE_TOKEN.encode()).hexdigest(),
+                      versions=snapshot['state']['plans']['plan-demo']['body']['versions'])
         line = encoded(dict(seq=seq, prev_sha256=snapshot['journal_sha256'], op='snapshot',
                             at=NOW - 1, data=record))
         path.write_bytes(path.read_bytes() + line)
         snapshot.update(seq=seq, journal_sha256=sha256(line).hexdigest())
-        # Store mirrors the observation metadata; the viewer still whitelists
-        # fields even if a damaged/forward record contains private additions.
-        saved = deepcopy(record)
+        saved = {k: v for k, v in record.items() if k not in ('token_sha256', 'versions')}
         saved['seq'] = seq
         snapshot['state'].setdefault('snapshots', {})['anti/' + reference] = saved
         write_snapshot(self.study, snapshot)
