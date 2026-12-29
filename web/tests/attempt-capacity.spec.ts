@@ -20,7 +20,10 @@ async function context(page:Page,options:{defaults?:boolean;nodes?:boolean;block
     {name:'legacy-c',priority_group:3,order:3,priority:3,status:'occupied',reason:'Legacy occupied'},
     {name:'restricted-d',priority_group:4,order:4,priority:4,status:'restricted',selectable:false,reason:'Synthetic restricted'},
     {name:'denied-e',priority_group:null,order:5,priority:5,status:'forbidden',selectable:false,reason:'Synthetic denied'},
-    {name:'disabled-f',priority_group:5,order:6,priority:6,status:'available',selectable:false,reason:'Synthetic disabled'}
+    {name:'disabled-f',priority_group:5,order:6,priority:6,status:'available',selectable:false,reason:'Synthetic disabled'},
+    {name:'unverified-g',priority_group:6,order:7,priority:7,status:'available',reason:'Synthetic idle',occupied_queue_diagnostic:{stage:'reservation_registry',reason:'evidence_unverified'}},
+    {name:'error-h',priority_group:7,order:8,priority:8,status:'available',reason:'Synthetic idle',occupied_queue_error:'Account unavailable'},
+    {name:'legacy-i',priority_group:8,order:9,priority:9,status:'available',reason:'Legacy idle'}
    ].map(n=>({...n,options:[{fraction:'1/2',cores:24,mem_gb:48,tier:'general',...(options.blockedHalf&&n.name==='busy-b'?{selectable:false}:{})},{fraction:'1/4',cores:12,mem_gb:24,tier:'mini',...(options.blockedHalf?{selectable:true}:{})}]}))}};
   }
   await route.fulfill({json:data});
@@ -59,6 +62,25 @@ for(const verdict of Object.keys(labels) as Verdict[])test(`backend verdict is a
  await expect(page.getByRole('button',{name:'保存并新建',exact:true})).toBeEnabled();
 });
 
+test('large Slurm partition shows the full list and the last fitting node',async({page})=>{
+ await context(page);
+ await page.route('**/api/attempt-capacity',route=>{
+  const request=route.request().postDataJSON(),data=advice(request);
+  if(request.cluster==='batch'){
+   data.cores=8;data.mem_gb=16;
+   data.nodes=Array.from({length:366},(_,i)=>({...data.nodes[0],name:`compute-${i+1}`,availability:i===365?'enough':'queue'}));
+  }
+  return route.fulfill({json:data});
+ });
+ await open(page);await page.getByLabel('集群',{exact:true}).selectOption('batch');
+ await panel(page).getByText('节点判断明细（366）').click();
+ await expect(panel(page).getByRole('heading')).toContainText(labels.enough);
+ const rows=panel(page).getByRole('listitem');
+ await expect(rows).toHaveCount(366);
+ await expect(rows.first()).toContainText(`compute-1：${labels.queue}`);
+ await expect(rows.last()).toContainText(`compute-366：${labels.enough}`);
+});
+
 test('late responses cannot replace current entry tier or selected node',async({page})=>{
  await context(page,{nodes:true});const pending:Route[]=[];
  await page.route('**/api/attempt-capacity',route=>{pending.push(route);});
@@ -78,8 +100,9 @@ test('occupied selectable nodes preserve order fractions and legacy restrictions
  await context(page,{nodes:true});const calls:Record<string,string>[]=[];
  await page.route('**/api/attempt-capacity',route=>{const r=route.request().postDataJSON();calls.push(r);return route.fulfill({json:advice(r,'queue')});});
  await open(page);const target=page.getByLabel('目标节点',{exact:true});
- expect(await target.locator('option').evaluateAll(es=>es.map(e=>(e as HTMLOptionElement).value))).toEqual(['','idle-a','busy-b','legacy-c','restricted-d','denied-e','disabled-f']);
- for(const name of ['legacy-c','restricted-d','denied-e','disabled-f'])await expect(target.locator(`option[value="${name}"]`)).toHaveJSProperty('disabled',true);
+ expect(await target.locator('option').evaluateAll(es=>es.map(e=>(e as HTMLOptionElement).value))).toEqual(['','idle-a','busy-b','legacy-c','restricted-d','denied-e','disabled-f','unverified-g','error-h','legacy-i']);
+ await expect(target.locator('option[value="legacy-i"]')).toHaveJSProperty('disabled',false);
+ for(const name of ['legacy-c','restricted-d','denied-e','disabled-f','unverified-g','error-h'])await expect(target.locator(`option[value="${name}"]`)).toHaveJSProperty('disabled',true);
  await target.selectOption('busy-b');await expect(panel(page)).toContainText(labels.queue);
  await expect(page.getByRole('row').filter({has:page.getByRole('rowheader',{name:'busy-b'})})).toContainText('已占用 · 可选择');
  await expect(page.getByRole('button',{name:'保存并新建',exact:true})).toBeEnabled();

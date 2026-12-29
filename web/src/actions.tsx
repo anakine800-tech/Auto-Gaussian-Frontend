@@ -29,6 +29,9 @@ type NodeRow = {
   status: string;
   reason: string;
   selectable?: boolean;
+  selectable_reason?: string;
+  occupied_queue_error?: string;
+  occupied_queue_diagnostic?: { stage: string; reason: string };
   options: NodeOption[];
 };
 type NodeTargets = {
@@ -80,7 +83,13 @@ function draftTier(cluster: Cluster | undefined, inherited: string) {
       : "simple";
 }
 function nodeSelectable(node: NodeRow) {
-  return node.selectable ?? node.status === "available";
+  if (node.selectable !== undefined) return node.selectable === true;
+  return (
+    node.status === "available" &&
+    node.occupied_queue_error == null &&
+    node.occupied_queue_diagnostic == null &&
+    node.selectable_reason == null
+  );
 }
 function resources(input: string, tier: Tier) {
   return (
