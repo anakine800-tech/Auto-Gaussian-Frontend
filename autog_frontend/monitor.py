@@ -193,6 +193,14 @@ def validate_monitor(data):
     def integer(value, nullable=False):
         require(type(value) is int and value >= 0 or nullable and value is None)
 
+    def account_fields(row):
+        if 'occupied_queue_account' not in row:
+            return
+        account = row['occupied_queue_account']
+        require(isinstance(account, dict))
+        if 'source' in account:
+            require(account['source'] in ('scheduler', 'full'))
+
     def timestamp(value, nullable=False):
         if nullable and value is None:
             return
@@ -271,6 +279,7 @@ def validate_monitor(data):
         require(isinstance(own, dict) or not data['ok'] and own is None)
         require(isinstance(cluster, dict) or not data['ok'] and cluster is None)
         if own is not None:
+            account_fields(own)
             integer(own['cores_in_use'])
             for key in ('cores_running', 'cores_queued', 'committed_cap'):
                 if key in own:
@@ -364,6 +373,7 @@ def validate_monitor(data):
             integer(cluster['cores_total'], True)
             integer(cluster['cores_used'], True)
             for node in rows(cluster['nodes']):
+                account_fields(node)
                 string(node['name']); string(node['state'])
                 integer(node['cores_total'], True); integer(node['cores_used'], True)
                 for key in ('mem_total_gb', 'mem_assigned_gb'):

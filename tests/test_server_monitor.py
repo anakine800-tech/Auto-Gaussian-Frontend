@@ -66,6 +66,28 @@ class ServerMonitorTests(unittest.TestCase):
             data['cluster']['jobs'][0].pop(key, None)
         self.assertIs(validate_monitor(data), data)
 
+    def test_optional_budget_and_pbs_account_source(self):
+        data = enriched_snapshot()
+        cluster = data['cluster']
+        cluster['budget'] = None
+        for row in (data['own'], cluster['nodes'][0]):
+            account = dict(server='fixture', committed=8, queued=2, source='scheduler')
+            row['occupied_queue_account'] = account
+            self.assertIs(validate_monitor(data), data)
+            for invalid in (None, True, 'unknown', []):
+                account['source'] = invalid
+                with self.subTest(source=invalid), self.assertRaises(ValueError):
+                    validate_monitor(data)
+            account['source'] = 'full'
+            self.assertIs(validate_monitor(data), data)
+            del account['source']
+            self.assertIs(validate_monitor(data), data)
+        del cluster['budget']
+        self.assertIs(validate_monitor(data), data)
+        cluster['budget'] = dict(core_hours=100, used=0, reserved=-1)
+        with self.assertRaises(ValueError):
+            validate_monitor(data)
+
     def test_optional_job_nodes_in_current_and_legacy_snapshots(self):
         for fixture, group in ((monitor_snapshot, 'own'), (enriched_snapshot, 'own'),
                                (enriched_snapshot, 'cluster')):

@@ -626,6 +626,28 @@ class ActionsTests(unittest.TestCase):
                 self.assertEqual(recovered['availability'], 'enough')
                 self.assertEqual(sum(c[0] == 'capacity' for c in self.calls()), before + 2)
 
+    def test_large_slurm_capacity_preserves_and_validates_the_last_node(self):
+        payload = dict(cluster='batch', tier='general')
+        reply = capacity_response(settings(self.studies), **payload)
+        enough = reply['nodes'][0]
+        queued = dict(enough, availability='queue')
+
+        def capacity():
+            self.control(capacity_response=reply)
+            return self.client.post('/api/attempt-capacity', json=payload,
+                                    headers={'X-AG-Token': self.token}).json()
+
+        for count in (366, 4096):
+            with self.subTest(count=count):
+                reply['nodes'] = [dict(queued, name=f'compute-{i}') for i in range(1, count)]
+                reply['nodes'].append(dict(enough, name=f'compute-{count}'))
+                self.assertEqual(capacity(), reply)
+        reply['nodes'].append(dict(enough, name='overflow'))
+        self.assertEqual(capacity()['availability'], 'unknown')
+        reply['nodes'].pop()
+        reply['nodes'][-1]['fits_total'] = 1
+        self.assertEqual(capacity()['availability'], 'unknown')
+
     def test_t158_capacity_verdicts_and_bad_or_mismatched_responses(self):
         actions = Actions(Studies(self.studies), self.fake)
         payload = dict(cluster='default', tier='general')
@@ -652,6 +674,24 @@ class ActionsTests(unittest.TestCase):
             self.assertEqual(actions.capacity(payload)['availability'], 'unknown')
             self.assertEqual(run.call_count, 1)
         self.assertFalse(actions.lock.locked())
+
+    def test_available_node_cannot_bypass_account_failure_before_draft(self):
+        actions, targets = self.node_setup()
+        node = targets['nodes'][0]
+        config = json.loads((self.root/'control.json').read_text())
+        payload = dict(action='prepare', study='butane-demo', attempt='prepared', cluster='default',
+                       input=gjf(), tier='general', walltime='01:00:00', label='target',
+                       relation='derived_from', method_basis='Synthetic only',
+                       target_node=node['name'], node_fraction='1/2')
+        for failure in (dict(selectable=False), dict(occupied_queue_error='Account unavailable'),
+                        dict(selectable_reason='Reservations unverified'),
+                        dict(occupied_queue_diagnostic=dict(stage='reservation_registry',
+                                                            reason='evidence_unverified'))):
+            with self.subTest(failure=failure):
+                self.control(**config, nodes_response=dict(targets, nodes=[node | failure]))
+                with self.assertRaisesRegex(StudyError, 'Target node is unavailable'):
+                    actions.execute(payload)
+                self.assertFalse((self.study/'drafts').exists())
 
     def test_t158_explicit_selectability_allows_occupied_and_retains_other_guards(self):
         actions, targets = self.node_setup()

@@ -22,6 +22,7 @@ from .monitor import retry_timestamp
 from .autonomy import read_autonomy, manual_block, validate_status
 
 MAX_BODY = 1024 * 1024
+MAX_CAPACITY_NODES = 4096
 TIMEOUT = 420
 AUTONOMY_TIMEOUT = 15
 AUTONOMY_OUTPUT_LIMIT = 4 * 1024 * 1024
@@ -114,7 +115,12 @@ def targets_fresh(data):
 
 
 def node_selectable(row):
-    return row.get('selectable', row['status'] == 'available') is True
+    if 'selectable' in row:
+        return row['selectable'] is True
+    # Legacy idle status is insufficient when account verification failed.
+    return (row['status'] == 'available' and row.get('occupied_queue_error') is None
+            and row.get('occupied_queue_diagnostic') is None
+            and row.get('selectable_reason') is None)
 
 
 def validate_capacity(data, cluster, tier, target, resources):
@@ -125,7 +131,7 @@ def validate_capacity(data, cluster, tier, target, resources):
             or type(data.get('cores')) is not int or data['cores'] != resources['cores']
             or type(data.get('mem_gb')) is not int or data['mem_gb'] != resources['mem_gb']
             or type(data.get('snapshot_fresh')) is not bool
-            or not isinstance(data.get('nodes'), list) or len(data['nodes']) > 256):
+            or not isinstance(data.get('nodes'), list) or len(data['nodes']) > MAX_CAPACITY_NODES):
         raise ValueError('Capacity response does not match the request')
     for key in ('sampled_at', 'valid_until'):
         if data[key] is not None:
@@ -137,7 +143,7 @@ def validate_capacity(data, cluster, tier, target, resources):
     rows = []
     for row in [data, *data['nodes']]:
         if (not isinstance(row, dict) or row.get('availability') not in ('enough', 'queue', 'unknown', 'not_applicable')
-                or (row.get('fits_total') is not None and type(row['fits_total']) is not bool)
+                or 'fits_total' not in row or (row['fits_total'] is not None and type(row['fits_total']) is not bool)
                 or not isinstance(row.get('reasons'), list) or len(row['reasons']) > 32
                 or any(not isinstance(v, str) or len(v) > 400 for v in row['reasons'])
                 or any(row.get(k) is not None and (not isinstance(row[k], str) or len(row[k]) > 400)
