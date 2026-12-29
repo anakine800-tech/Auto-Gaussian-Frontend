@@ -52,7 +52,9 @@ def create_autonomy(study, phase='running', *, lease='active', now=None):
                  updated_at=now - 1)
     journal = encoded(dict(seq=1, prev_sha256=None, op='init', at=now - 10001, data={}))
     event = dict(seq=2, prev_sha256=sha256(journal).hexdigest(), op='update', at=now - 1,
-                 data=dict(summary=state['summary'], token=FAKE_TOKEN))
+                 data=dict(run_id='wake-demo', token_sha256=sha256(FAKE_TOKEN.encode()).hexdigest(),
+                           versions=versions, summary=state['summary'], pending=state['pending'],
+                           objects=state['objects']))
     line = encoded(event)
     journal += line
     snapshot = dict(seq=2, journal_sha256=sha256(line).hexdigest(), state=state)

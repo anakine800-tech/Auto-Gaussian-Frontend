@@ -1079,6 +1079,40 @@ class AutonomyActionTests(unittest.TestCase):
         queries = [row for row in self.calls() if row[0] == 'autonomy']
         self.assertEqual(queries, [['autonomy', 'status', '--study', str(self.study), '--json']] * 2)
 
+    def test_private_lease_and_presubmit_evidence_never_reaches_http_or_bypasses_preflight(self):
+        from tests.autonomy_fixture import FAKE_TOKEN, encoded, write_snapshot
+        snapshot = self.saved('paused', lease='expired')
+        state = snapshot['state']
+        lease = state['lease']
+        lease.update(holder_pid=1234567, holder_started_at='2020-01-01T00:00:00+00:00',
+                     holder_host_sha256='ab' * 32)
+        details = dict(run_id=lease['run_id'], round_id=lease['round_id'], object_id='demo',
+                       plan_sha256=state['plans']['plan-demo']['sha256'], attempt_id=None,
+                       reason='stderr: ' + FAKE_TOKEN + ' /private/hidden.log')
+        state['presubmit_failures'] = [dict(details, at=state['updated_at'])]
+        line = encoded(dict(seq=3, prev_sha256=snapshot['journal_sha256'], op='presubmit_failure',
+                            at=state['updated_at'], data=dict(details, token_sha256=lease['token_sha256'])))
+        with (self.study / 'autonomy/journal.jsonl').open('ab') as journal:
+            journal.write(line)
+        snapshot.update(seq=3, journal_sha256=hashlib.sha256(line).hexdigest())
+        write_snapshot(self.study, snapshot)
+        for url in ('/api/studies/butane-demo/autonomy', '/api/actions/butane-demo/prepared'):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200)
+            view = response.json()
+            view = view.get('autonomy', view)
+            self.assertEqual(view['status'], 'ok')
+            self.assertEqual(view['events'][-1], dict(seq=3, op='presubmit_failure', at=state['updated_at']))
+            for private in (FAKE_TOKEN, 'holder_', 'hidden.log', 'stderr', lease['holder_host_sha256']):
+                self.assertNotIn(private, response.text)
+        del lease['token_sha256']
+        self.control(autonomy_response=snapshot)
+        self.assertEqual(self.post('fetch').status_code, 200)
+        lease['holder_pid'] = False
+        self.control(autonomy_response=snapshot)
+        self.assertEqual(self.post('fetch').status_code, 409)
+        self.assertEqual([row[0] for row in self.write_calls()], ['fetch'])
+
     def test_old_backend_absent_works_but_existing_unverifiable_state_refuses(self):
         self.control(autonomy_code=2, autonomy_stderr='unsupported command')
         self.assertEqual(self.post('fetch').status_code, 200)
